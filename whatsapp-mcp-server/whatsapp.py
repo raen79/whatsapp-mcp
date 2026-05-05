@@ -8,6 +8,7 @@ import json
 import audio
 
 MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
+WHATSAPP_CONTACTS_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'whatsapp.db')
 WHATSAPP_API_BASE_URL = "http://localhost:8080/api"
 
 @dataclass
@@ -392,12 +393,38 @@ def list_chats(
 
 def search_contacts(query: str) -> List[Contact]:
     """Search contacts by name or phone number."""
+    query = query.strip()
+    if not query:
+        return []
+
+    def display_name(*names: Optional[str]) -> Optional[str]:
+        for name in names:
+            if name and name.strip():
+                return name.strip()
+        return None
+
+    def add_contact(contacts_by_jid, jid: str, name: Optional[str]) -> None:
+        if not jid or jid.endswith("@g.us"):
+            return
+
+        phone_number = jid.split('@')[0]
+        existing = contacts_by_jid.get(jid)
+        if existing and existing.name:
+            return
+
+        contacts_by_jid[jid] = Contact(
+            phone_number=phone_number,
+            name=name or phone_number,
+            jid=jid,
+        )
+
+    contacts_by_jid = {}
+
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()
         
-        # Split query into characters to support partial matching
-        search_pattern = '%' +query + '%'
+        search_pattern = '%' + query + '%'
         
         cursor.execute("""
             SELECT DISTINCT 
@@ -413,23 +440,67 @@ def search_contacts(query: str) -> List[Contact]:
         
         contacts = cursor.fetchall()
         
-        result = []
         for contact_data in contacts:
-            contact = Contact(
-                phone_number=contact_data[0].split('@')[0],
-                name=contact_data[1],
-                jid=contact_data[0]
-            )
-            result.append(contact)
-            
-        return result
+            add_contact(contacts_by_jid, contact_data[0], contact_data[1])
         
     except sqlite3.Error as e:
         print(f"Database error: {e}")
-        return []
     finally:
         if 'conn' in locals():
             conn.close()
+
+    if os.path.exists(WHATSAPP_CONTACTS_DB_PATH):
+        try:
+            conn = sqlite3.connect(WHATSAPP_CONTACTS_DB_PATH)
+            cursor = conn.cursor()
+
+            cursor.execute("""
+                SELECT DISTINCT
+                    their_jid,
+                    first_name,
+                    full_name,
+                    push_name,
+                    business_name,
+                    redacted_phone
+                FROM whatsmeow_contacts
+                WHERE
+                    their_jid NOT LIKE '%@g.us'
+                    AND (
+                        LOWER(COALESCE(first_name, '')) LIKE LOWER(?)
+                        OR LOWER(COALESCE(full_name, '')) LIKE LOWER(?)
+                        OR LOWER(COALESCE(push_name, '')) LIKE LOWER(?)
+                        OR LOWER(COALESCE(business_name, '')) LIKE LOWER(?)
+                        OR LOWER(COALESCE(redacted_phone, '')) LIKE LOWER(?)
+                        OR LOWER(their_jid) LIKE LOWER(?)
+                    )
+                ORDER BY full_name, first_name, push_name, business_name, their_jid
+                LIMIT 50
+            """, (
+                search_pattern,
+                search_pattern,
+                search_pattern,
+                search_pattern,
+                search_pattern,
+                search_pattern,
+            ))
+
+            for contact_data in cursor.fetchall():
+                add_contact(
+                    contacts_by_jid,
+                    contact_data[0],
+                    display_name(contact_data[2], contact_data[1], contact_data[3], contact_data[4]),
+                )
+
+        except sqlite3.Error as e:
+            print(f"Database error while searching WhatsApp contacts: {e}")
+        finally:
+            if 'conn' in locals():
+                conn.close()
+
+    return sorted(
+        contacts_by_jid.values(),
+        key=lambda contact: ((contact.name or "").lower(), contact.phone_number),
+    )[:50]
 
 
 def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
