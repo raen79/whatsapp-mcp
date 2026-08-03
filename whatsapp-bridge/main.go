@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -202,6 +203,26 @@ type SendMessageRequest struct {
 	MediaPath string `json:"media_path,omitempty"`
 }
 
+type uploadResult struct {
+	response whatsmeow.UploadResponse
+	err      error
+}
+
+func uploadMediaWithTimeout(client *whatsmeow.Client, mediaData []byte, mediaType whatsmeow.MediaType, timeout time.Duration) (whatsmeow.UploadResponse, error) {
+	resultChannel := make(chan uploadResult, 1)
+	go func() {
+		response, err := client.Upload(context.Background(), mediaData, mediaType)
+		resultChannel <- uploadResult{response: response, err: err}
+	}()
+
+	select {
+	case result := <-resultChannel:
+		return result.response, result.err
+	case <-time.After(timeout):
+		return whatsmeow.UploadResponse{}, fmt.Errorf("media upload timed out after %s", timeout)
+	}
+}
+
 // Function to send a WhatsApp message
 func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
 	if !client.IsConnected() {
@@ -279,11 +300,15 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Document types (for any other file type)
 		default:
 			mediaType = whatsmeow.MediaDocument
-			mimeType = "application/octet-stream"
+			if fileExt == "pdf" {
+				mimeType = "application/pdf"
+			} else {
+				mimeType = "application/octet-stream"
+			}
 		}
 
 		// Upload media to WhatsApp servers
-		resp, err := client.Upload(context.Background(), mediaData, mediaType)
+		resp, err := uploadMediaWithTimeout(client, mediaData, mediaType, 60*time.Second)
 		if err != nil {
 			return false, fmt.Sprintf("Error uploading media: %v", err)
 		}
@@ -362,7 +387,9 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	// Send message
-	_, err = client.SendMessage(context.Background(), recipientJID, msg)
+	sendContext, cancelSend := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelSend()
+	_, err = client.SendMessage(sendContext, recipientJID, msg)
 
 	if err != nil {
 		return false, fmt.Sprintf("Error sending message: %v", err)
@@ -677,6 +704,16 @@ func extractDirectPathFromURL(url string) string {
 
 // Start a REST API server to expose the WhatsApp client functionality
 func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
+	// A service-specific health endpoint lets the launcher distinguish this
+	// bridge from an unrelated process that happens to own the same port.
+	http.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"service":   "whatsapp-bridge",
+			"connected": client.IsConnected(),
+		})
+	})
+
 	// Handler for sending messages
 	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
@@ -906,7 +943,16 @@ func main() {
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
 	// Start REST API server
-	startRESTServer(client, messageStore, 8080)
+	port := 8081
+	if configuredPort := os.Getenv("WHATSAPP_BRIDGE_PORT"); configuredPort != "" {
+		parsedPort, parseErr := strconv.Atoi(configuredPort)
+		if parseErr != nil || parsedPort < 1 || parsedPort > 65535 {
+			logger.Errorf("Invalid WHATSAPP_BRIDGE_PORT %q", configuredPort)
+			return
+		}
+		port = parsedPort
+	}
+	startRESTServer(client, messageStore, port)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
