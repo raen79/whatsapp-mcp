@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -13,7 +14,9 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,6 +27,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waMmsRetry"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -45,6 +49,21 @@ type Message struct {
 type MessageStore struct {
 	db *sql.DB
 }
+
+type mediaRetryResult struct {
+	directPath string
+	err        error
+}
+
+type mediaRetryWaiter struct {
+	mediaKey []byte
+	result   chan mediaRetryResult
+}
+
+var mediaRetryWaiters = struct {
+	sync.Mutex
+	items map[types.MessageID]*mediaRetryWaiter
+}{items: make(map[types.MessageID]*mediaRetryWaiter)}
 
 // Initialize message store
 func NewMessageStore() (*MessageStore, error) {
@@ -507,6 +526,73 @@ func (store *MessageStore) GetMediaInfo(id, chatJID string) (string, string, str
 	return mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, err
 }
 
+func uniqueMediaFilename(filename, messageID string) string {
+	ext := filepath.Ext(filename)
+	base := strings.TrimSuffix(filepath.Base(filename), ext)
+	if base == "" {
+		base = "media"
+	}
+	return fmt.Sprintf("%s_%s%s", base, messageID, ext)
+}
+
+func requestMediaRetry(ctx context.Context, client *whatsmeow.Client, messageID, chatJID string, mediaKey []byte) (string, error) {
+	chat, err := types.ParseJID(chatJID)
+	if err != nil {
+		return "", fmt.Errorf("invalid chat JID for media retry: %w", err)
+	}
+
+	waiter := &mediaRetryWaiter{mediaKey: mediaKey, result: make(chan mediaRetryResult, 1)}
+	mediaRetryWaiters.Lock()
+	if _, exists := mediaRetryWaiters.items[types.MessageID(messageID)]; exists {
+		mediaRetryWaiters.Unlock()
+		return "", fmt.Errorf("media retry already pending for message %s", messageID)
+	}
+	mediaRetryWaiters.items[types.MessageID(messageID)] = waiter
+	mediaRetryWaiters.Unlock()
+	defer func() {
+		mediaRetryWaiters.Lock()
+		delete(mediaRetryWaiters.items, types.MessageID(messageID))
+		mediaRetryWaiters.Unlock()
+	}()
+
+	info := &types.MessageInfo{
+		MessageSource: types.MessageSource{Chat: chat, Sender: chat, IsGroup: chat.Server == types.GroupServer},
+		ID:            types.MessageID(messageID),
+	}
+	if err := client.SendMediaRetryReceipt(ctx, info, mediaKey); err != nil {
+		return "", fmt.Errorf("failed to request media re-upload: %w", err)
+	}
+
+	select {
+	case result := <-waiter.result:
+		return result.directPath, result.err
+	case <-ctx.Done():
+		return "", fmt.Errorf("timed out waiting for media retry: %w", ctx.Err())
+	}
+}
+
+func handleMediaRetry(evt *events.MediaRetry) {
+	mediaRetryWaiters.Lock()
+	waiter := mediaRetryWaiters.items[evt.MessageID]
+	mediaRetryWaiters.Unlock()
+	if waiter == nil {
+		return
+	}
+
+	notification, err := whatsmeow.DecryptMediaRetryNotification(evt, waiter.mediaKey)
+	directPath := ""
+	if err == nil && notification.GetResult() != waMmsRetry.MediaRetryNotification_SUCCESS {
+		err = fmt.Errorf("media retry returned %s", notification.GetResult().String())
+	}
+	if err == nil {
+		directPath = notification.GetDirectPath()
+	}
+	if err == nil && directPath == "" {
+		err = fmt.Errorf("media retry returned no direct path")
+	}
+	waiter.result <- mediaRetryResult{directPath: directPath, err: err}
+}
+
 // MediaDownloader implements the whatsmeow.DownloadableMessage interface
 type MediaDownloader struct {
 	URL           string
@@ -584,6 +670,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	if mediaType == "" {
 		return false, "", "", "", fmt.Errorf("not a media message")
 	}
+	filename = uniqueMediaFilename(filename, messageID)
 
 	// Create directory for the chat if it doesn't exist
 	if err := os.MkdirAll(chatDir, 0755); err != nil {
@@ -642,6 +729,19 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 
 	// Download the media using whatsmeow client
 	mediaData, err := client.Download(context.Background(), downloader)
+	if errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) ||
+		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) ||
+		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410) {
+		retryCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		directPath, retryErr := requestMediaRetry(retryCtx, client, messageID, chatJID, mediaKey)
+		if retryErr != nil {
+			return false, "", "", "", fmt.Errorf("media URL expired and retry failed: %w", retryErr)
+		}
+		downloader.URL = ""
+		downloader.DirectPath = directPath
+		mediaData, err = client.Download(retryCtx, downloader)
+	}
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
 	}
@@ -845,6 +945,9 @@ func main() {
 			// Process history sync events
 			handleHistorySync(client, messageStore, v, logger)
 
+		case *events.MediaRetry:
+			handleMediaRetry(v)
+
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
 
@@ -906,7 +1009,16 @@ func main() {
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
 	// Start REST API server
-	startRESTServer(client, messageStore, 8080)
+	port := 8081
+	if rawPort := os.Getenv("WHATSAPP_BRIDGE_PORT"); rawPort != "" {
+		parsedPort, err := strconv.Atoi(rawPort)
+		if err != nil || parsedPort < 1 || parsedPort > 65535 {
+			logger.Errorf("Invalid WHATSAPP_BRIDGE_PORT %q", rawPort)
+			return
+		}
+		port = parsedPort
+	}
+	startRESTServer(client, messageStore, port)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
