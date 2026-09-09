@@ -19,14 +19,26 @@ from whatsapp import (
 mcp = FastMCP("whatsapp")
 
 @mcp.tool()
-def search_contacts(query: str) -> List[Dict[str, Any]]:
+def search_contacts(query: str) -> Dict[str, Any]:
     """Search WhatsApp contacts by name or phone number.
     
     Args:
         query: Search term to match against contact names or phone numbers
     """
     contacts = whatsapp_search_contacts(query)
-    return contacts
+    serialized_contacts = [
+        {
+            "phone_number": contact.phone_number,
+            "name": contact.name,
+            "jid": contact.jid,
+        }
+        for contact in contacts
+    ]
+
+    return {
+        "contacts": serialized_contacts,
+        "count": len(serialized_contacts),
+    }
 
 @mcp.tool()
 def list_messages(
